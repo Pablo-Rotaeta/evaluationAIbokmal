@@ -1,0 +1,556 @@
+import os
+import csv
+import re
+import json
+from collections import defaultdict
+from transformers import pipeline
+from jiwer import wer
+
+# -----------------------------
+# Configuration
+# -----------------------------
+audio_folder = r"C:\Users\olbap\OneDrive\Desktop\VoiceProvider\dataset_dnb\2025august_200calls"
+csv_path = os.path.join(audio_folder, "dataset_200.csv")
+dialect_path = os.path.join(audio_folder, "dialect.csv")
+cache_path = os.path.join(audio_folder, ".asr_cache.json")  # Archivo oculto de caché
+TOTAL_RECORDINGS = 200  # Total recordings
+
+# -----------------------------
+# Manual WER rules
+# -----------------------------
+manual_rules = [
+    # special words - MEJORAS: usar espacios explícitos y flags re.IGNORECASE
+    (r"(?i)\b(e u|eu)\b", "e_u"),
+    (r"(?i)\b(b s u|bsu)\b", "b_s_u"),
+    (r"(?i)\b(d n b appen|dn b appen|d n b appen|dnb appen|d n b|dnb)\b", "d_n_b_appen"),
+    (r"(?i)\b(bank i d|bank i det|bank ir den|banced|bancid|bankid|banked|bank i den|bank id)\b", "bank_i_d"),
+    (r"(?i)\b(e faktura|efaktura|efakturer)\b", "e_faktura"),
+    (r"(?i)\bvips\b", "vipps"),
+    (r"(?i)\b(swift adressen|sriftadressen)\b", "swift_adressen"),
+    (r"(?i)\baksjespare konto\b", "aksjesparekonto"),
+    (r"(?i)\b(bankkord|bankkordt|\(\(bankkort\)\))\b", "bankkort"),
+    (r"(?i)\b(kreditkort|credit cort)\b", "kredittkort"),
+    (r"(?i)\b\(\(bankdosa\)\)\b", "bankdosa"),
+    (r"(?i)\bbankkontor\b", "bankkontoer"),
+    (r"(?i)\b(mayl adressen|mail adressen)\b", "mailadressen"),
+    (r"(?i)\b(masterkardet|masterkard)\b", "mastercard"),
+    (r"(?i)\bvannkort\b", "bankkort"),
+    (r"(?i)\b(vipskontone|vippskontoen|vipskontonen)\b", "vipps kontoen"),
+    (r"(?i)\b(as|a s)\b", "a_s"),
+    (r"(?i)\b(verysjør|\(\(verisure\)\))\b", "verisure"),
+    (r"(?i)\bcod\b", "kode"),
+    (r"(?i)\bungdomskoptr\b", "ungdomskort"),
+    (r"(?i)\bconto opplysning\b", "kontoopplysning"),
+    (r"(?i)\bnetbanken\b", "nettbanken"),
+    (r"(?i)\bkode briken\b", "kodebrikken"),
+    (r"(?i)\bopp rette\b", "opprette"),
+    (r"(?i)\bhytte fritidsordning\b", "hyttefritidsordning"),
+    (r"(?i)\bfripolise pensjon\b", "fripolisepensjon"),
+    (r"(?i)\btjuetjue\b", "tjue tjue"),
+    (r"(?i)\bvippssvindel\b", "vipps svindel"),
+    (r"(?i)\bkontoutskript\b", "kontoutskrift"),
+    (r"(?i)\b(boliglånfrente|boliglåns rente)\b", "boliglånsrente"),
+    (r"(?i)\bconto\b", "konto"),
+    (r"(?i)\bkredittkorttrykk\b", "kredittkorttrekk"),
+    (r"(?i)\bkonto opplysning\b", "kontoopplysning"),
+    (r"(?i)\bfrigolise\b", "fripolise"),
+    (r"(?i)\bnetbakenmin\b", "nettbanken min"),
+    (r"(?i)\bkontant uttak\b", "kontantuttak"),
+    (r"(?i)\bkort svindel\b", "kortsvindel"),
+    (r"(?i)\bbil lan\b", "billån"),
+    (r"(?i)\bkort informasjon\b", "kortinformasjon"),
+    (r"(?i)\bnetbakenmin\b", "nettbanken min"),
+    # ignore tokens
+    (r"(?i)\b(ee|eee|em|m|hes|mm|qqq)\b", ""),
+]
+
+# -----------------------------
+# Normalization function
+# -----------------------------
+def normalize_ref_and_hyp(ref_text, hyp_text):
+    """
+    Normaliza referencia e hipótesis aplicando reglas y manejando marcadores.
+    Retorna: (ref_norm, hyp_norm, should_exclude)
+    should_exclude=True indica que el audio debe ser excluido
+    """
+    # Lowercase
+    ref_text = ref_text.lower()
+    hyp_text = hyp_text.lower()
+
+    # PRIMERO: Proteger TODOS los marcadores con paréntesis dobles ANTES de cualquier procesamiento
+    # Esto incluye (( )), ((bankdosa)), ((verisure)), ((bankkort)), etc.
+    # Proteger (( )) vacíos
+    ref_text = re.sub(r"\(\(\s*\)\)", "<<EMPTY_MARKER>>", ref_text)
+    hyp_text = re.sub(r"\(\(\s*\)\)", "<<EMPTY_MARKER>>", hyp_text)
+
+    # Proteger ((palabra)) - captura cualquier palabra entre paréntesis dobles y la extrae
+    ref_text = re.sub(r"\(\(([^)]+)\)\)", r"\1", ref_text)
+    hyp_text = re.sub(r"\(\(([^)]+)\)\)", r"\1", hyp_text)
+
+    # Replace underscores in original text
+    ref_text = ref_text.replace("_", " ")
+    hyp_text = hyp_text.replace("_", " ")
+
+    # Apply manual rules (these may introduce underscores)
+    for pattern, replacement in manual_rules:
+        ref_text = re.sub(pattern, replacement, ref_text)
+        hyp_text = re.sub(pattern, replacement, hyp_text)
+
+    # Clean extra spaces
+    ref_text = re.sub(r"\s+", " ", ref_text).strip()
+    hyp_text = re.sub(r"\s+", " ", hyp_text).strip()
+
+    # Preparar patrón combinado para marcadores (usando agrupación)
+    marker_alternatives = [
+        r"\[side speech\]",
+        r"\[fragment\]",
+        r"\[noise\]",
+        r"\[extral noise\]",
+        r"<<empty_marker>>"
+    ]
+    # Un patrón único para buscar marcadores (ignora mayúsc/minúsc)
+    marker_pattern = re.compile("(" + "|".join(marker_alternatives) + ")", flags=re.IGNORECASE)
+
+    # ======================================================
+    # CASO A: Marcador al INICIO del texto (buscar en el string completo)
+    # ======================================================
+    m_start = re.match(r"^\s*" + marker_pattern.pattern, ref_text, flags=re.IGNORECASE)
+    if m_start:
+        # Encontramos marcador al inicio: eliminarlo del texto de referencia
+        # Usamos sub solo para la primera ocurrencia al inicio
+        ref_text_after = re.sub(r"^\s*" + marker_pattern.pattern, "", ref_text, count=1, flags=re.IGNORECASE).strip()
+        # Si no queda nada, excluir
+        if not ref_text_after:
+            return "", "", True
+
+        # Primer contenido en referencia (primer token después de eliminar marcador)
+        ref_words_after = ref_text_after.split()
+        first_content_word = ref_words_after[0]
+
+        # Buscar la primera aparición de esa palabra en la hipótesis
+        hyp_words = hyp_text.split()
+        hyp_start_index = None
+        for i, hw in enumerate(hyp_words):
+            if hw == first_content_word:
+                hyp_start_index = i
+                break
+
+        # Si NO encontramos la palabra en la hipótesis -> excluir (no hay sincronía)
+        if hyp_start_index is None:
+            return "", "", True
+
+        # Truncar hipótesis desde ese índice y actualizar referencia
+        hyp_words = hyp_words[hyp_start_index:]
+        hyp_text = " ".join(hyp_words)
+        ref_text = " ".join(ref_words_after)
+        # Normal return later
+
+    # ======================================================
+    # CASO B: Marcador en MEDIO o FINAL (buscar primera ocurrencia en el texto)
+    # ======================================================
+    # Encontrar primera ocurrencia de marcador en ref_text (si existe)
+    m_any = marker_pattern.search(ref_text)
+    if m_any:
+        # Truncamos la referencia a la porción ANTES del marcador
+        trunc_ref = ref_text[:m_any.start()].strip()
+        # Si después del truncado no queda nada en la referencia -> excluir
+        if not trunc_ref:
+            return "", "", True
+
+        # Ahora debemos truncar la hipótesis TODO lo posterior al último match con trunc_ref
+        ref_words = trunc_ref.split()
+        hyp_words = hyp_text.split()
+
+        # Recorremos hyp_words buscando las palabras de ref_words en orden
+        i_ref = 0
+        last_matched_idx = -1
+        for j, hw in enumerate(hyp_words):
+            if i_ref < len(ref_words) and hw == ref_words[i_ref]:
+                last_matched_idx = j
+                i_ref += 1
+                # si llegamos a empatar toda la referencia, podemos parar
+                if i_ref == len(ref_words):
+                    break
+
+        # Si no se encontró siquiera la primera palabra de la referencia en la hipótesis -> excluir
+        if last_matched_idx == -1:
+            return "", "", True
+
+        # Truncar hipotesis hasta el último match encontrado (inclusive)
+        hyp_text = " ".join(hyp_words[: last_matched_idx + 1])
+        ref_text = trunc_ref
+
+    # En caso no haya marcador alguno (ni inicio ni medio/final) simplemente devolvemos textos normalizados
+    # (ya aplicamos reglas manuales y limpieza arriba)
+    ref_text = re.sub(r"\s+", " ", ref_text).strip()
+    hyp_text = re.sub(r"\s+", " ", hyp_text).strip()
+
+    # Si después de todo la referencia está vacía -> excluir
+    if not ref_text:
+        return "", "", True
+
+    return ref_text, hyp_text, False
+
+    # --- FIX para <<EMPTY MARKER>> al final de la referencia ---
+
+    # Detectar cualquier variante del marcador final
+    empty_marker_regex = r"<<\s*empty\s*marker\s*>>"
+
+    match = re.search(empty_marker_regex, ref_text, flags=re.IGNORECASE)
+
+    if match:
+        # 1. Truncar referencia antes del marcador
+        ref_text_no_marker = ref_text[:match.start()].strip()
+
+        # 2. Extraer palabras de referencia (sin marcador)
+        ref_words = ref_text_no_marker.split()
+
+        # 3. Buscar el último match en la hipótesis
+        hyp_words = hyp_text.split()
+
+        # Última palabra de referencia
+        if ref_words:
+            last_word = ref_words[-1]
+
+            # Buscar última aparición de esa palabra en HYP
+            last_match_index = None
+            for i, w in enumerate(hyp_words):
+                if w == last_word:
+                    last_match_index = i
+
+            if last_match_index is None:
+                # No hay match → excluir este audio
+                return "", "", True
+
+            # 4. Truncar hipótesis hasta el último match
+            hyp_text = " ".join(hyp_words[:last_match_index + 1])
+
+        # Actualizar referencia (ya sin marcador)
+        ref_text = ref_text_no_marker
+
+
+
+# -----------------------------
+# Weighted WER calculation
+# -----------------------------
+def calculate_weighted_wer(results):
+    """
+    Calcula el WER ponderado donde cada palabra tiene el mismo peso.
+    Usa los WER ya calculados y los pondera por el número de palabras en cada referencia.
+    
+    Weighted WER = Σ(WER_i × num_words_i) / Σ(num_words_i)
+    """
+    if not results:
+        return 0.0
+    
+    total_weighted_errors = 0.0
+    total_words = 0
+    
+    for r in results:
+        num_words = len(r["ref_norm"].split())
+        # WER_i × num_words_i nos da el número aproximado de errores en ese audio
+        weighted_errors = r["wer"] * num_words
+        
+        total_weighted_errors += weighted_errors
+        total_words += num_words
+    
+    if total_words == 0:
+        return 0.0
+    
+    weighted_wer = total_weighted_errors / total_words
+    return weighted_wer
+
+# -----------------------------
+# Cache management functions
+# -----------------------------
+def load_cache():
+    """Carga el caché desde el archivo JSON"""
+    if os.path.exists(cache_path):
+        try:
+            with open(cache_path, 'r', encoding='utf-8') as f:
+                return json.load(f)
+        except:
+            return {}
+    return {}
+
+def save_cache(cache):
+    """Guarda el caché en el archivo JSON"""
+    with open(cache_path, 'w', encoding='utf-8') as f:
+        json.dump(cache, f, ensure_ascii=False, indent=2)
+
+def clear_cache():
+    """Elimina el archivo de caché"""
+    if os.path.exists(cache_path):
+        os.remove(cache_path)
+        print("✓ Cache cleared successfully!")
+    else:
+        print("No cache file found.")
+
+# -----------------------------
+# Load transcripts
+# -----------------------------
+references = {}
+with open(csv_path, newline="", encoding="utf-8") as f:
+    reader = csv.reader(f, delimiter=";")
+    for row in reader:
+        if len(row) >= 2:
+            audio_id = row[0].zfill(3)
+            transcript = row[1]
+            references[audio_id] = transcript
+
+# -----------------------------
+# Load dialects
+# -----------------------------
+dialects = {}
+with open(dialect_path, newline="", encoding="utf-8") as f:
+    reader = csv.reader(f, delimiter=";")
+    for row in reader:
+        if len(row) >= 2:
+            audio_id = row[0].zfill(3)
+            dialect = row[1].strip().lower()
+            if "usikker" not in dialect:  # skip uncertain
+                dialects[audio_id] = dialect
+
+# -----------------------------
+# Group audio IDs by dialect
+# -----------------------------
+groups = defaultdict(list)
+for audio_id, dialect in dialects.items():
+    groups[dialect].append(audio_id)
+
+classified_count = sum(len(lst) for lst in groups.values())
+unclassified_count = TOTAL_RECORDINGS - classified_count
+
+# -----------------------------
+# Load cache
+# -----------------------------
+print("Loading cache...")
+asr_cache = load_cache()
+cached_count = len(asr_cache)
+print(f"✓ Found {cached_count} cached transcriptions\n")
+
+# -----------------------------
+# Load ASR pipeline (only if needed)
+# -----------------------------
+pipe = None
+
+def get_pipe():
+    """Lazy loading del pipeline ASR"""
+    global pipe
+    if pipe is None:
+        print("Loading ASR model (this may take a moment)...")
+        pipe = pipeline(
+            "automatic-speech-recognition",
+            model="NbAiLab/nb-wav2vec2-1b-bokmaal"
+        )
+        print("✓ Model loaded successfully!\n")
+    return pipe
+
+# -----------------------------
+# Main interactive loop
+# -----------------------------
+while True:
+    print("\n" + "="*60)
+    print("Available dialects:")
+    for d, items in groups.items():
+        cached_in_dialect = sum(1 for aid in items if aid in asr_cache)
+        cache_info = f" [{cached_in_dialect}/{len(items)} cached]"
+        print(f"  - {d} ({len(items)} audios){cache_info}")
+    print(f"\nUnclassified recordings: {unclassified_count}")
+    print(f"Total cached transcriptions: {len(asr_cache)}/{TOTAL_RECORDINGS}")
+    print("\nOptions:")
+    print("  - Enter dialect name to analyze")
+    print("  - 'all' to process all dialects")
+    print("  - 'clear' to clear cache")
+    print("  - 'exit' to quit")
+    print("="*60)
+
+    selected = input("\nYour choice: ").strip().lower()
+    
+    if selected == "exit":
+        break
+    
+    if selected == "clear":
+        clear_cache()
+        asr_cache = {}
+        continue
+
+    # Handle "all" option
+    if selected == "all":
+        selected_groups = list(groups.keys())
+    elif selected not in groups:
+        print(f"❌ Dialect '{selected}' not found. Try again.")
+        continue
+    else:
+        selected_groups = [selected]
+
+    # Ask user how many examples to show
+    try:
+        n_examples = int(input("How many examples to display for lowest/highest WER? "))
+    except ValueError:
+        n_examples = 5
+
+    all_results = []
+
+    for sel in selected_groups:
+        audio_ids = groups[sel]
+        results = []
+        
+        # Identificar qué audios necesitan procesamiento
+        to_process = [aid for aid in audio_ids if aid not in asr_cache]
+        
+        if to_process:
+            print(f"\n📊 Dialect '{sel}': {len(audio_ids)} total, {len(to_process)} need processing")
+            
+            # Cargar el modelo solo si hay algo que procesar
+            pipe = get_pipe()
+            
+            for idx, audio_id in enumerate(to_process, 1):
+                audio_filename = f"{audio_id}_utt01.wav"
+                audio_path = os.path.join(audio_folder, audio_filename)
+                
+                if not os.path.exists(audio_path):
+                    continue
+
+                print(f"  Processing {idx}/{len(to_process)}: {audio_filename}", end="\r")
+                
+                result = pipe(audio_path)
+                hyp_text = result["text"]
+                
+                # Guardar en caché
+                asr_cache[audio_id] = hyp_text
+            
+            print()  # Nueva línea
+            
+            # Guardar caché después de procesar cada dialecto
+            save_cache(asr_cache)
+            print(f"✓ Cache updated ({len(asr_cache)} total transcriptions saved)")
+        else:
+            print(f"\n✓ Dialect '{sel}': All {len(audio_ids)} audios already cached")
+
+        # Construir resultados usando el caché
+        excluded_audios = []  # Audios excluidos por ser solo ((palabra))
+        
+        for audio_id in audio_ids:
+            if audio_id not in asr_cache:
+                continue
+                
+            audio_filename = f"{audio_id}_utt01.wav"
+            hyp_text = asr_cache[audio_id]
+            ref_text = references.get(audio_id, "")
+            
+            if not ref_text:
+                continue
+
+            # Verificar si la referencia es SOLO ((palabra)) o ((frase))
+            # Es decir, todo el contenido está entre paréntesis dobles
+            ref_stripped = ref_text.strip()
+            if re.fullmatch(r"\(\([^)]+\)\)", ref_stripped):
+                excluded_audios.append({
+                    "audio": audio_filename,
+                    "ref": ref_text,
+                    "reason": "Reference contains only content in double parentheses"
+                })
+                continue
+
+            ref_norm, hyp_norm, should_exclude = normalize_ref_and_hyp(ref_text, hyp_text)
+            
+            # Si debe excluirse por problemas de sincronización con marcadores
+            if should_exclude:
+                excluded_audios.append({
+                    "audio": audio_filename,
+                    "ref": ref_text,
+                    "hyp": hyp_text,
+                    "reason": "Cannot sync after initial marker or empty after normalization"
+                })
+                continue
+            
+            # Si después de normalizar no queda nada en la referencia, también excluir
+            if not ref_norm.strip():
+                excluded_audios.append({
+                    "audio": audio_filename,
+                    "ref": ref_text,
+                    "reason": "Reference is empty after normalization"
+                })
+                continue
+            
+            error = wer(ref_norm, hyp_norm)
+
+            results.append({
+                "audio": audio_filename,
+                "ref": ref_text,
+                "hyp": hyp_text,
+                "ref_norm": ref_norm,
+                "hyp_norm": hyp_norm,
+                "wer": error
+            })
+
+        if not results and not excluded_audios:
+            print(f"❌ No audios processed for dialect '{sel}'.")
+            continue
+
+        all_results.extend(results)
+
+        # Stats per dialect
+        avg_wer = sum(r["wer"] for r in results) / len(results) if results else 0
+        weighted_wer_dialect = calculate_weighted_wer(results)
+        zero_wer_count = sum(1 for r in results if r["wer"] == 0.0)
+        
+        print(f"\n{'─'*60}")
+        print(f"📈 Stats for dialect '{sel}'")
+        print(f"{'─'*60}")
+        print(f"  Audios analyzed: {len(results)}")
+        if excluded_audios:
+            print(f"  Audios excluded: {len(excluded_audios)}")
+        print(f"  Average WER: {avg_wer:.3f}")
+        print(f"  Weighted WER: {weighted_wer_dialect:.3f}")
+        print(f"  Perfect matches (WER=0): {zero_wer_count}")
+        
+        # Mostrar audios excluidos si los hay
+        if excluded_audios:
+            print(f"\n🚫 Excluded audios:")
+            for ex in excluded_audios:
+                print(f"  - {ex['audio']}: {ex['ref']}")
+                print(f"    Reason: {ex['reason']}")
+
+        # Sort results
+        if not results:
+            print(f"\n⚠️  No valid results to display for this dialect.")
+            continue
+            
+        nonzero_sorted = [r for r in results if r["wer"] > 0]
+        lowest = sorted(nonzero_sorted, key=lambda x: x["wer"])[:n_examples]
+        highest = sorted(nonzero_sorted, key=lambda x: x["wer"], reverse=True)[:n_examples]
+
+        print(f"\n🏆 {n_examples} Audios with LOWEST WER (non-zero)")
+        print("─"*60)
+        for r in lowest:
+            print(f"\n📁 {r['audio']}")
+            print(f"  REF: {r['ref_norm']}")
+            print(f"  HYP: {r['hyp_norm']}")
+            print(f"  WER: {r['wer']:.3f}")
+
+        print(f"\n⚠️  {n_examples} Audios with HIGHEST WER")
+        print("─"*60)
+        for r in highest:
+            print(f"\n📁 {r['audio']}")
+            print(f"  REF: {r['ref_norm']}")
+            print(f"  HYP: {r['hyp_norm']}")
+            print(f"  WER: {r['wer']:.3f}")
+
+    # Aggregate stats for all dialects if "all" selected
+    if selected == "all" and all_results:
+        avg_wer_all = sum(r["wer"] for r in all_results) / len(all_results)
+        weighted_wer_all = calculate_weighted_wer(all_results)
+        zero_wer_count_all = sum(1 for r in all_results if r["wer"] == 0.0)
+        
+        print(f"\n{'═'*60}")
+        print(f"🌍 AGGREGATE STATS - ALL DIALECTS")
+        print(f"{'═'*60}")
+        print(f"  Total audios analyzed: {len(all_results)}")
+        print(f"  Average WER: {avg_wer_all:.3f}")
+        print(f"  Weighted WER: {weighted_wer_all:.3f}")
+        print(f"  Perfect matches (WER=0): {zero_wer_count_all}")
+        print(f"{'═'*60}")
+
+print("\n👋 Goodbye!")
